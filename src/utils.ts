@@ -1,4 +1,9 @@
-import { PoolHistoryPoint } from './types';
+import {
+  AnnouncementItem,
+  ClosureRecord,
+  DailySchedule,
+  PoolHistoryPoint,
+} from './types';
 
 export const DAY_LABELS = ['週日', '週一', '週二', '週三', '週四', '週五', '週六'] as const;
 
@@ -53,35 +58,143 @@ export function getTaipeiDate(baseDate: Date = new Date()): Date {
 }
 
 /**
+ * Checks whether a Taipei date ('YYYY-MM-DD') is the 4th Monday of the month.
+ * NTU Sports Center closes the gym and swimming pool for routine maintenance
+ * on the 4th Monday of every month until 17:00.
+ * Days 22-28 uniquely identify the 4th occurrence of any weekday in a month.
+ */
+export function isFourthMonday(dateStr: string, day?: number): boolean {
+  const parts = dateStr.split('-').map(Number);
+  if (parts.length !== 3 || parts.some(Number.isNaN)) return false;
+  const dayOfMonth = parts[2];
+  const resolvedDay = day ?? new Date(`${dateStr}T12:00:00+08:00`).getUTCDay();
+  return resolvedDay === 1 && dayOfMonth >= 22 && dayOfMonth <= 28;
+}
+
+/**
+ * Returns the daily operating schedule (in minutes from midnight, Asia/Taipei)
+ * as the single source of truth for both backend and frontend.
+ */
+export function getDailySchedule(dateStr: string, day: number): DailySchedule {
+  if (day === 0) {
+    return { openMin: 540, closeMin: 1050, crawlerOpenMin: 510, isMaintenanceDay: false };
+  }
+  if (day === 6) {
+    return { openMin: 540, closeMin: 1290, crawlerOpenMin: 510, isMaintenanceDay: false };
+  }
+  if (isFourthMonday(dateStr, day)) {
+    return { openMin: 1020, closeMin: 1290, crawlerOpenMin: 990, isMaintenanceDay: true };
+  }
+  return { openMin: 480, closeMin: 1290, crawlerOpenMin: 450, isMaintenanceDay: false };
+}
+
+const CLOSURE_KEYWORD_REGEX = /閉館|休館/;
+const EXCLUDE_NOTICE_REGEX = /工程|施工|改善|施作|暫停借用|場地申請/;
+const POOL_SCOPE_REGEX = /綜合體育館|游泳池|溫水泳池|泳池/;
+const MONTH_DAY_REGEX = /(\d{1,2})月(\d{1,2})日/;
+
+function resolveAnnouncementYear(month: number, refYear: number, refMonth: number): number {
+  if (refMonth - month >= 6) return refYear + 1;
+  if (month - refMonth >= 6) return refYear - 1;
+  return refYear;
+}
+
+function isValidCalendarDate(year: number, month: number, day: number): boolean {
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const d = new Date(Date.UTC(year, month - 1, day));
+  return d.getUTCFullYear() === year && d.getUTCMonth() === month - 1 && d.getUTCDate() === day;
+}
+
+/**
+ * Parses NTU Sports Center announcements into pool-applicable closure dates.
+ * Only matches announcements mentioning closure (閉館/休館) for the main building
+ * (綜合體育館) or swimming pool (游泳池/溫水泳池), resolving year rollovers (Dec -> Jan).
+ */
+export function parseClosureAnnouncements(
+  announcements: AnnouncementItem[],
+  referenceDateStr: string
+): ClosureRecord[] {
+  if (!Array.isArray(announcements) || announcements.length === 0) return [];
+  const [refYear, refMonth] = referenceDateStr.split('-').map(Number);
+  if (Number.isNaN(refYear) || Number.isNaN(refMonth)) return [];
+
+  const byDate = new Map<string, ClosureRecord>();
+  for (const item of announcements) {
+    const title = (item?.title || '').trim();
+    if (!title) continue;
+    if (!CLOSURE_KEYWORD_REGEX.test(title)) continue;
+    if (EXCLUDE_NOTICE_REGEX.test(title)) continue;
+    if (!POOL_SCOPE_REGEX.test(title)) continue;
+
+    const mdMatch = MONTH_DAY_REGEX.exec(title);
+    if (!mdMatch) continue;
+    const month = parseInt(mdMatch[1], 10);
+    const day = parseInt(mdMatch[2], 10);
+    const year = resolveAnnouncementYear(month, refYear, refMonth);
+    if (!isValidCalendarDate(year, month, day)) continue;
+
+    const dateStr = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    if (!byDate.has(dateStr)) {
+      byDate.set(dateStr, {
+        date: dateStr,
+        title,
+        ...(item.url ? { url: item.url } : {}),
+      });
+    }
+  }
+  return [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
+}
+
+/**
+ * Merges existing and newly parsed closure records, deduplicating by date
+ * and pruning records older than `retentionDays` before `todayStr`.
+ */
+export function mergeClosures(
+  existing: ClosureRecord[],
+  incoming: ClosureRecord[],
+  todayStr: string,
+  retentionDays: number = 30
+): ClosureRecord[] {
+  const cutoffDate = new Date(`${todayStr}T00:00:00Z`);
+  cutoffDate.setUTCDate(cutoffDate.getUTCDate() - retentionDays);
+  const cutoffStr = cutoffDate.toISOString().slice(0, 10);
+
+  const byDate = new Map<string, ClosureRecord>();
+  for (const rec of existing || []) {
+    if (rec?.date && rec.date >= cutoffStr) {
+      byDate.set(rec.date, rec);
+    }
+  }
+  for (const rec of incoming || []) {
+    if (rec?.date && rec.date >= cutoffStr) {
+      byDate.set(rec.date, rec);
+    }
+  }
+  return [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
+}
+
+/**
  * Checks if NTU sports center swimming pool is currently open to the public.
  * Official public opening hours:
  * - Mon - Fri: 08:00 - 21:30 (480 to 1290 minutes)
+ * - 4th Monday of each month: 17:00 - 21:30 (1020 to 1290 minutes)
  * - Sat: 09:00 - 21:30 (540 to 1290 minutes)
  * - Sun: 09:00 - 17:30 (540 to 1050 minutes)
  */
 export function isOperatingHours(date: Date = new Date()): boolean {
-  const { day, timeValue } = getTaipeiTimeParts(date);
-
-  if (day >= 1 && day <= 5 && timeValue >= 480 && timeValue <= 1290) return true;
-  if (day === 6 && timeValue >= 540 && timeValue <= 1290) return true;
-  if (day === 0 && timeValue >= 540 && timeValue <= 1050) return true;
-  return false;
+  const { dateStr, day, timeValue } = getTaipeiTimeParts(date);
+  const { openMin, closeMin } = getDailySchedule(dateStr, day);
+  return timeValue >= openMin && timeValue <= closeMin;
 }
 
 /**
  * Checks if the crawler should collect data.
- * Starts 30 minutes before official opening (07:30 weekdays, 08:30 weekends) as pre-opening warm-up buffer.
- * - Mon - Fri: 07:30 - 21:30 (450 to 1290 minutes)
- * - Sat: 08:30 - 21:30 (510 to 1290 minutes)
- * - Sun: 08:30 - 17:30 (510 to 1050 minutes)
+ * Starts 30 minutes before official opening (07:30 weekdays, 08:30 weekends, 16:30 on 4th Monday) as pre-opening warm-up buffer.
  */
 export function isCrawlerActiveHours(date: Date = new Date()): boolean {
-  const { day, timeValue } = getTaipeiTimeParts(date);
-
-  if (day >= 1 && day <= 5 && timeValue >= 450 && timeValue <= 1290) return true;
-  if (day === 6 && timeValue >= 510 && timeValue <= 1290) return true;
-  if (day === 0 && timeValue >= 510 && timeValue <= 1050) return true;
-  return false;
+  const { dateStr, day, timeValue } = getTaipeiTimeParts(date);
+  const { crawlerOpenMin, closeMin } = getDailySchedule(dateStr, day);
+  return timeValue >= crawlerOpenMin && timeValue <= closeMin;
 }
 
 /**
@@ -100,18 +213,21 @@ export function isPointInOperatingHours(point: { day?: string; date?: string; ti
     dayOfWeek = DAY_LABELS.indexOf(point.day as any);
   }
   if (dayOfWeek === -1 && point.date) {
-    dayOfWeek = new Date(`${point.date}T12:00:00+08:00`).getDay();
+    dayOfWeek = new Date(`${point.date}T12:00:00+08:00`).getUTCDay();
   }
 
-  // Weekday (Mon-Fri): Keep 07:30 - 21:30
+  if (point.date && dayOfWeek !== -1) {
+    const { crawlerOpenMin, closeMin } = getDailySchedule(point.date, dayOfWeek);
+    return timeValue >= crawlerOpenMin && timeValue <= closeMin;
+  }
+
+  // Fallback when point.date is omitted (e.g., unit tests passing only { day, time })
   if (dayOfWeek >= 1 && dayOfWeek <= 5) {
     return timeValue >= 450 && timeValue <= 1290;
   }
-  // Saturday: Keep 08:30 - 21:30
   if (dayOfWeek === 6) {
     return timeValue >= 510 && timeValue <= 1290;
   }
-  // Sunday: Keep 08:30 - 17:30
   if (dayOfWeek === 0) {
     return timeValue >= 510 && timeValue <= 1050;
   }
@@ -320,6 +436,10 @@ export function calculateTypicalHistory(
   const validDailySeries: Record<string, Record<string, number>> = {};
 
   for (const date of validDates) {
+    // Exclude 4th Monday maintenance days (closed until 17:00) so neither
+    // daytime zeros nor 17:00 opening-rush dynamics distort normal Mondays.
+    if (isFourthMonday(date, targetDayOfWeek)) continue;
+
     const dayPoints = [...sameDayPointsByDate[date]].sort((a, b) => a.time.localeCompare(b.time));
     if (dayPoints.length === 0) continue;
 

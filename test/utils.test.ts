@@ -6,11 +6,15 @@ import {
   DAY_LABELS,
   generateMockHistory,
   getActiveWindowHistory,
+  getDailySchedule,
   getTaipeiDate,
   getTaipeiTimeParts,
   isCrawlerActiveHours,
+  isFourthMonday,
   isOperatingHours,
   isPointInOperatingHours,
+  mergeClosures,
+  parseClosureAnnouncements,
 } from '../src/utils';
 
 describe('Utils', () => {
@@ -75,6 +79,34 @@ describe('Utils', () => {
       const d = new Date('2026-11-08T15:00:00+08:00');
       expect(isOperatingHours(d)).toBe(true);
     });
+
+    it('should handle 4th Monday maintenance day (closed until 17:00, crawler starts at 16:30)', () => {
+      // 2026-11-23 is the 4th Monday of November 2026
+      expect(isFourthMonday('2026-11-23')).toBe(true);
+      expect(isFourthMonday('2026-11-16')).toBe(false); // 3rd Monday
+      expect(isFourthMonday('2026-11-30')).toBe(false); // 5th Monday
+      expect(isFourthMonday('2026-06-22')).toBe(true);  // 4th Monday when 1st is Monday
+
+      const morning = new Date('2026-11-23T13:45:00+08:00');
+      expect(isOperatingHours(morning)).toBe(false);
+      expect(isCrawlerActiveHours(morning)).toBe(false);
+
+      const preOpen = new Date('2026-11-23T16:30:00+08:00');
+      expect(isOperatingHours(preOpen)).toBe(false);
+      expect(isCrawlerActiveHours(preOpen)).toBe(true);
+
+      const justBeforeOpen = new Date('2026-11-23T16:59:00+08:00');
+      expect(isOperatingHours(justBeforeOpen)).toBe(false);
+
+      const atOpen = new Date('2026-11-23T17:00:00+08:00');
+      expect(isOperatingHours(atOpen)).toBe(true);
+      expect(isCrawlerActiveHours(atOpen)).toBe(true);
+
+      // 5th Monday (2026-11-30) should follow normal Monday hours
+      const fifthMondayMorning = new Date('2026-11-30T10:00:00+08:00');
+      expect(isOperatingHours(fifthMondayMorning)).toBe(true);
+      expect(getDailySchedule('2026-11-30', 1).isMaintenanceDay).toBe(false);
+    });
   });
 
   describe('isPointInOperatingHours', () => {
@@ -85,6 +117,16 @@ describe('Utils', () => {
       expect(isPointInOperatingHours({ day: '週四', time: '07:35' })).toBe(true);
       expect(isPointInOperatingHours({ day: '週四', time: '21:30' })).toBe(true);
       expect(isPointInOperatingHours({ day: '週四', time: '21:35' })).toBe(false);
+    });
+
+    it('should filter out maintenance hours before 16:30 on 4th Monday', () => {
+      expect(isPointInOperatingHours({ date: '2026-11-23', day: '週一', time: '13:45' })).toBe(false);
+      expect(isPointInOperatingHours({ date: '2026-11-23', day: '週一', time: '16:25' })).toBe(false);
+      expect(isPointInOperatingHours({ date: '2026-11-23', day: '週一', time: '16:30' })).toBe(true);
+      expect(isPointInOperatingHours({ date: '2026-11-23', day: '週一', time: '21:30' })).toBe(true);
+      expect(isPointInOperatingHours({ date: '2026-11-23', day: '週一', time: '21:35' })).toBe(false);
+      // Normal Monday retains morning hours
+      expect(isPointInOperatingHours({ date: '2026-11-16', day: '週一', time: '08:00' })).toBe(true);
     });
 
     it('should handle weekends correctly', () => {
@@ -306,6 +348,74 @@ describe('Utils', () => {
       const wedTypical = calculateNetTypicalHistory(wedHistory, 3, '2026-11-04', 14);
       expect(wedTypical[0].time).toBe('08:00');
       expect(wedTypical[wedTypical.length - 1].time).toBe('21:30');
+    });
+
+    it('should exclude 4th Monday maintenance days from normal Monday typical curve', () => {
+      const monHistory = [
+        // 2026-10-26: 4th Monday (0 in daytime, 30 in evening) -> must be excluded
+        { date: '2026-10-26', day: '週一', time: '17:00', value: 10 },
+        { date: '2026-10-26', day: '週一', time: '18:30', value: 30 },
+        // 2026-11-02: Normal Monday
+        { date: '2026-11-02', day: '週一', time: '08:00', value: 12 },
+        { date: '2026-11-02', day: '週一', time: '18:30', value: 50 },
+      ];
+      const monTypical = calculateNetTypicalHistory(monHistory, 1, '2026-11-23', 28);
+      const pt0800 = monTypical.find((p) => p.time === '08:00');
+      const pt1830 = monTypical.find((p) => p.time === '18:30');
+      expect(pt0800?.avg).toBe(12);
+      expect(pt1830?.avg).toBe(50);
+    });
+  });
+
+  describe('parseClosureAnnouncements & mergeClosures', () => {
+    it('should filter out construction and non-pool venue announcements while resolving cross-year dates', () => {
+      const parsed = parseClosureAnnouncements(
+        [
+          { title: '1月1日元旦閉館公告(綜合體育館)', url: 'https://rent.pe.ntu.edu.tw/news/?K=171' },
+          { title: '12月25日行憲紀念日閉館公告(綜合體育館)', url: 'https://rent.pe.ntu.edu.tw/news/?K=169' },
+          { title: '綜合體育館無障礙廁所改善工程施作公告11/16-1/14' },
+          { title: '12月28日健身中心設備保養休館公告(健身中心)' },
+          { title: '12月30日溫水泳池水質檢修閉館公告(溫水泳池)' },
+        ],
+        '2026-12-25'
+      );
+
+      expect(parsed).toEqual([
+        {
+          date: '2026-12-25',
+          title: '12月25日行憲紀念日閉館公告(綜合體育館)',
+          url: 'https://rent.pe.ntu.edu.tw/news/?K=169',
+        },
+        {
+          date: '2026-12-30',
+          title: '12月30日溫水泳池水質檢修閉館公告(溫水泳池)',
+        },
+        {
+          date: '2027-01-01',
+          title: '1月1日元旦閉館公告(綜合體育館)',
+          url: 'https://rent.pe.ntu.edu.tw/news/?K=171',
+        },
+      ]);
+    });
+
+    it('should merge closures, deduplicate by date, and prune expired records', () => {
+      const merged = mergeClosures(
+        [
+          { date: '2026-10-01', title: '10月1日舊公告' },
+          { date: '2026-12-25', title: '舊標題' },
+        ],
+        [
+          { date: '2026-12-25', title: '12月25日行憲紀念日閉館公告(綜合體育館)' },
+          { date: '2027-01-01', title: '1月1日元旦閉館公告(綜合體育館)' },
+        ],
+        '2026-12-25',
+        30
+      );
+
+      expect(merged).toEqual([
+        { date: '2026-12-25', title: '12月25日行憲紀念日閉館公告(綜合體育館)' },
+        { date: '2027-01-01', title: '1月1日元旦閉館公告(綜合體育館)' },
+      ]);
     });
   });
 });

@@ -2,15 +2,15 @@
 ### NTU Sports Center Swimming Pool Real-time Monitor & Edge Serverless Engine
 
 [![Live Demo](https://img.shields.io/badge/Live%20Demo-pool.ethanchen-ai.workers.dev-0d6efd?style=for-the-badge&logo=cloudflare)](https://pool.ethanchen-ai.workers.dev/)
-[![CI](https://github.com/ethanchen-ai/pool/actions/workflows/ci.yml/badge.svg)](https://github.com/ethanchen-ai/pool/actions/workflows/ci.yml)
-[![Deploy to Cloudflare Workers](https://github.com/ethanchen-ai/pool/actions/workflows/deploy.yml/badge.svg)](https://github.com/ethanchen-ai/pool/actions/workflows/deploy.yml)
-[![AI-Assisted](https://img.shields.io/badge/AI--Assisted-Pair%20Programming-blueviolet?style=flat-square&logo=openai)](https://github.com/ethanchen-ai/pool)
 [![Cloudflare Workers](https://img.shields.io/badge/Cloudflare-Workers-F38020?logo=cloudflare&logoColor=white)](https://workers.cloudflare.com/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.5-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![Vitest](https://img.shields.io/badge/Vitest-3.0-FCC72B?logo=vitest&logoColor=black)](https://vitest.dev/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 專為國立臺灣大學綜合體育館溫水游泳池設計的輕量級無伺服器（Serverless）邊緣即時監控、時序預測與決策看板系統。
+
+> [!NOTE]
+> 本儲存庫為公開架構、演算法與工程決策展示版，正式部署與基礎設施設定維護於私有儲存庫。
 
 ---
 
@@ -35,7 +35,7 @@
 
 | 核心特色 | 技術實現 | 效益說明 |
 | :--- | :--- | :--- |
-| **🌐 Cloudflare 邊緣無伺服器爬蟲** | Cron Trigger + Workers + KV | 每 5 分鐘自動輕量採樣官網，邊緣節點零伺服器維護成本，實現邊緣節點零伺服器維護成本與高可用性。 |
+| **🌐 Cloudflare 邊緣無伺服器爬蟲** | Cron Trigger + Workers + KV | 每 5 分鐘自動輕量採樣官網，實現邊緣節點零伺服器維護成本與高可用性。 |
 | **🔮 雙軌加權移動平均預測** | 75% 短期 WMA + 25% 常態斜率 | 結合過去 15 分鐘 3:2:1 加權變化率與 4 週同星期常態均線斜率，人潮湧入時提前調低警戒門檻，避免泳客到場踩雷。 |
 | **📈 邊緣常態歷史與時段對齊** | 5 分鐘網格線性插值 | 彙整過去 4 週（28 天）同星期走勢，濾除全天無效日，平滑內插均線並依星期嚴格鎖定泳池開放時段。 |
 | **🤖 現代化 AI 協同開發實踐** | VS Code + Antigravity + GitHub + Cloudflare | 開發者主導架構與邏輯定義，AI 協同加速型別設計、35 項單元測試覆蓋與自動化 CI/CD 部署。 |
@@ -50,13 +50,21 @@ flowchart TD
         NTU["🏛️ 台大體育館官方即時網頁 (rent.pe.ntu.edu.tw)"]
     end
 
+    subgraph Relay["台灣節點中繼 (Geo-restricted Origin Resilience)"]
+        TWRelay["🇹🇼 台灣節點中繼 (優先代抓／鎖死目標網址 + Token 驗證)"]
+    end
+
     subgraph CrawlerEngine["邊緣爬蟲引擎 (Cloudflare Worker Cron)"]
-        Cron["⏱️ 定時觸發器 (每 5 分鐘一次)"] --> Guard{"⏱️ 營業時段守衛 (台北時間)"}
-        Guard -->|"營業時段內"| Fetcher["🌐 非同步 HTTP 擷取"]
-        NTU -. "抓取 HTML 頁面" .-> Fetcher
+        Cron["⏱️ 定時觸發器 (每 5 分鐘一次)"] --> Guard{"⏱️ 營業時段與休館守衛<br/>(台北時間 / 第4個週一保養日 / 官網閉館公告)"}
+        Guard -->|"開放時段內"| Fetcher["🌐 非同步 HTTP 擷取"]
+        NTU -. "1. 優先透過台灣中繼抓取" .-> TWRelay
+        TWRelay -. "回傳 HTML 與首頁公告" .-> Fetcher
+        NTU -. "2. 中繼異常時邊緣直連備援" .-> Fetcher
         Fetcher --> Regex["🕷️ Regex 容錯解析現場人數"]
+        Fetcher --> ClosureParser["📅 閉館公告解析 (跨年推算 / 場館與施工過濾)"]
         Regex --> Sanitizer["🧹 清洗非營業時間資料"]
-        Sanitizer --> KV[("💾 Cloudflare KV : ntu_pool")]
+        ClosureParser --> KV[("💾 Cloudflare KV : ntu_pool")]
+        Sanitizer --> KV
     end
 
     subgraph ServiceEngine["邊緣 API 與決策引擎 (Cloudflare Worker Fetch)"]
@@ -89,7 +97,18 @@ flowchart TD
 * 📖 **[深入解析 1：加權移動平均人潮預測演算法與 7 水道門檻推導](docs/predictive-crowd-offset.md)**  
   *詳細計算公式、時間軸視窗分解、防止過度敏感與極端調整限制機制，以及尖峰急湧與散場情境驗算。*
 * ⚖️ **[深入解析 2：技術決策紀錄與架構權衡 (Decision Log & Trade-offs)](docs/decision-log.md)**  
-  *收錄爬蟲選型（Regex vs. DOM）、雙軌加權移動平均 vs. 機器學習、UTC 跨時區防護、API 封包瘦身與常態歷史 5 分鐘網格插值。*
+  *收錄爬蟲選型（Regex vs. DOM）、雙軌加權移動平均 vs. 機器學習、UTC 跨時區防護、API 封包瘦身、常態歷史 5 分鐘網格插值、台灣節點中繼架構與靜態閉館公告自動解析。*
+
+---
+
+## 📊 維運實績與公開驗證 (Operations & Public Verification)
+
+本系統持續於真實環境運行並公開記錄資料治理與演算法驗證結果：
+
+* 🧹 **[Issue #1：2026-12-08 ~ 12-14 官網人數卡死於 13 異常樣本清理與資料品質治理](https://github.com/ethanchen-ai/ntu-pool/issues/1)**  
+  記錄上游計數器異常卡死期間的異常樣本識別、KV 歷史資料清理流程，以及對常態歷史曲線的污染防護。
+* 📈 **[Issue #2：30,023 筆全歷史 Walk-Forward 紅燈預測回測](https://github.com/ethanchen-ai/ntu-pool/issues/2)**  
+  針對全歷史 30,023 筆真實採樣點進行 Walk-Forward 滾動回測，比較現行雙軌預測機制與單純歷史人潮法之紅燈預警表現（漏報 **216** 次 vs. **232** 次；誤報 **256** 次 vs. **195** 次）。
 
 ---
 
